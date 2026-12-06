@@ -1,6 +1,6 @@
 import sys
 import torchvision.transforms.functional as tvf
-# 伪造模块路径以重定向导入
+# Redirect the legacy torchvision functional import for compatibility.
 sys.modules['torchvision.transforms.functional_tensor'] = tvf
 import torch
 import torch.nn as nn
@@ -218,7 +218,7 @@ class ComponentChannelInteraction(nn.Module):
 
 
 class MultiScaleFrequencyGate(nn.Module):
-    """Multi-scale frequency gate used inside DFFN.
+    """Multi-scale frequency gate used inside MFFN.
 
     It builds frequency-aware gating from multiple pooled scales to better
     capture low/mid/high frequency responses.
@@ -226,7 +226,7 @@ class MultiScaleFrequencyGate(nn.Module):
     def __init__(self, dim: int, scales=(1, 2, 4), enable_ms_freq=True):
         super().__init__()
         self.norm = nn.LayerNorm(dim)
-        # 根据消融实验开关决定是否使用多尺度
+        # Select the configured scales for the MFFN ablation.
         self.scales = tuple(scales) if enable_ms_freq else (1,)
         self.convs = nn.ModuleList([
             nn.Sequential(
@@ -282,7 +282,7 @@ class HFRB(nn.Module):
         xh = xh.view(B, C, H, W)
         return xh
 
-class Channel_mixing(nn.Module):
+class FrequencyBandMixer(nn.Module):
     """ Channel Mixing.
     Args:
         dim (int): input channels.
@@ -471,8 +471,8 @@ class FrequencyGate(nn.Module):
         return x1 * x2
 
 
-class DFFN(nn.Module):
-    """ Dual frequency aggregation Feed-Forward Network.
+class MFFN(nn.Module):
+    """ Multi-scale Frequency Feed-Forward Network.
     Args:
         in_features (int): Number of input channels.
         hidden_features (int | None): Number of hidden channels. Default: None
@@ -486,7 +486,7 @@ class DFFN(nn.Module):
         hidden_features = hidden_features or in_features
         self.fc1 = nn.Linear(in_features, hidden_features)
         self.act = act_layer()
-        # 传递多尺度频域聚合开关
+        # Pass the multi-scale frequency aggregation option.
         self.fg = MultiScaleFrequencyGate(hidden_features//2, enable_ms_freq=enable_dffn_ms_freq)
         self.fc2 = nn.Linear(hidden_features//2, out_features)
         self.drop = nn.Dropout(drop)
@@ -548,7 +548,7 @@ class DynamicPosBias(nn.Module):
         return pos
 
 
-class Spatial_Attention(nn.Module):
+class WindowSpatialAttention(nn.Module):
     """ Spatial Self-Attention.
     It supports rectangle window (containing square window).
     Args:
@@ -651,7 +651,7 @@ class Spatial_Attention(nn.Module):
         return x
 
 
-class Spatial_Frequency_Attention(nn.Module):
+class SSFA(nn.Module):
     def __init__(self, dim, num_heads,
                  reso=64, split_size=[8,8], shift_size=[1,2], qkv_bias=False, qk_scale=None,
                  drop=0., attn_drop=0., b_idx=0, enable_sfa_symmetry=True):
@@ -664,7 +664,7 @@ class Spatial_Frequency_Attention(nn.Module):
         self.patches_resolution = reso
         self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
         self.hf = nn.Linear(dim, dim, bias=qkv_bias)
-        self.enable_sfa_symmetry = enable_sfa_symmetry  # 接收 SFA 对称开关
+        self.enable_sfa_symmetry = enable_sfa_symmetry  # Enable SSFA symmetry fusion.
 
         assert 0 <= self.shift_size[0] < self.split_size[0], "shift_size must in 0-split_size0"
         assert 0 <= self.shift_size[1] < self.split_size[1], "shift_size must in 0-split_size1"
@@ -680,7 +680,7 @@ class Spatial_Frequency_Attention(nn.Module):
         )
 
         self.attns = nn.ModuleList([
-                Spatial_Attention(
+                WindowSpatialAttention(
                     dim//2, idx = i,
                     split_size=split_size, num_heads=num_heads//2, dim_out=dim//2,
                     qk_scale=qk_scale, attn_drop=attn_drop, proj_drop=drop, position_bias=True)
@@ -798,7 +798,7 @@ class Spatial_Frequency_Attention(nn.Module):
         attention_reshape = attened_x.transpose(-2,-1).contiguous().view(B, C, H, W)
         spatial_map = self.spatial_projection(attention_reshape)
         
-        # 依据开关决定是否执行人脸空间对称机制
+        # Apply symmetry fusion when enabled.
         if self.enable_sfa_symmetry and spatial_map is not None:
             w = torch.sigmoid(self.sym_weight)
             spatial_map = (1 - w) * spatial_map + w * torch.flip(spatial_map, dims=[3])
@@ -822,7 +822,7 @@ class Spatial_Frequency_Attention(nn.Module):
         return x
 
 
-class Channel_Transposed_Attention(nn.Module):
+class CICA(nn.Module):
     def __init__(self, dim, num_heads=8, qkv_bias=False, qk_scale=None, attn_drop=0., proj_drop=0., semantic_ch: int = 0, enable_cta_component=True):
         super().__init__()
         self.num_heads = num_heads
@@ -842,11 +842,11 @@ class Channel_Transposed_Attention(nn.Module):
 
         # optional facial component channel interaction (semantic-guided)
         self.semantic_ch = int(semantic_ch)
-        self.enable_cta_component = enable_cta_component # 接收 CTA 组件交互开关
+        self.enable_cta_component = enable_cta_component  # Enable CICA component interaction.
         self.comp_interact = ComponentChannelInteraction(dim=dim, semantic_ch=self.semantic_ch) if self.semantic_ch > 0 else None
 
     def forward(self, x, H, W, sem=None):
-        # 依据开关强制切断语义信号流入 CTA 进行组件交互
+        # Disable semantic component interaction for the corresponding ablation.
         if not self.enable_cta_component:
             sem = None
 
@@ -895,7 +895,7 @@ class Channel_Transposed_Attention(nn.Module):
         return x
 
 
-class FCA(nn.Module):
+class EFDTransformerBlock(nn.Module):
     def __init__(self, dim, num_heads, reso=64, split_size=[2,4],shift_size=[1,2], expansion_factor=4., qkv_bias=False, qk_scale=None, drop=0.,
                  attn_drop=0., drop_path=0., act_layer=nn.GELU, norm_layer=nn.LayerNorm, b_idx=0, semantic_ch: int = 0,
                  enable_sfa_symmetry=True, enable_cta_component=True, enable_dffn_ms_freq=True):
@@ -903,22 +903,22 @@ class FCA(nn.Module):
         self.norm1 = norm_layer(dim)
         self.norm2 = norm_layer(dim)
         if b_idx % 2 == 0:
-            # SFA
-            self.attn = Spatial_Frequency_Attention(
+            # SSFA
+            self.attn = SSFA(
                 dim, num_heads=num_heads, reso=reso, split_size=split_size, shift_size=shift_size, qkv_bias=qkv_bias, qk_scale=qk_scale,
                 drop=drop, attn_drop=attn_drop, b_idx=b_idx, enable_sfa_symmetry=enable_sfa_symmetry
             )
         else:
-            # CTA
-            self.attn = Channel_Transposed_Attention(
+            # CICA
+            self.attn = CICA(
                 dim, num_heads=num_heads, qkv_bias=qkv_bias, qk_scale=qk_scale, attn_drop=attn_drop,
                 proj_drop=drop, semantic_ch=semantic_ch, enable_cta_component=enable_cta_component
             )
 
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
         ffn_hidden_dim = int(dim * expansion_factor)
-        # DFFN
-        self.ffn = DFFN(in_features=dim, hidden_features=ffn_hidden_dim, out_features=dim, act_layer=act_layer, enable_dffn_ms_freq=enable_dffn_ms_freq)
+        # MFFN
+        self.ffn = MFFN(in_features=dim, hidden_features=ffn_hidden_dim, out_features=dim, act_layer=act_layer, enable_dffn_ms_freq=enable_dffn_ms_freq)
 
     def forward(self, x, x_size, edge=None, sem=None):
         H , W = x_size
@@ -926,7 +926,7 @@ class FCA(nn.Module):
         x = x + self.drop_path(self.ffn(self.norm2(x), H, W, sem=sem))
         return x
 
-class FDM(nn.Module):
+class PFDB(nn.Module):
     def __init__(self,
                  dim,
                  expansion_factor=4.,
@@ -939,12 +939,12 @@ class FDM(nn.Module):
                  enable_dffn_ms_freq=True):
         super().__init__()
         self.norm1 = norm_layer(dim)
-        self.cm_block = Channel_mixing(dim)
+        self.cm_block = FrequencyBandMixer(dim)
         self.semantic_ch = int(semantic_ch)
         self.guidance = GuidanceEncoder(dim, semantic_ch=self.semantic_ch)
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
         ffn_hidden_dim = int(dim * expansion_factor)
-        self.ffn = DFFN(in_features=dim, hidden_features=ffn_hidden_dim, out_features=dim, act_layer=act_layer, enable_dffn_ms_freq=enable_dffn_ms_freq)
+        self.ffn = MFFN(in_features=dim, hidden_features=ffn_hidden_dim, out_features=dim, act_layer=act_layer, enable_dffn_ms_freq=enable_dffn_ms_freq)
         self.norm2 = norm_layer(dim)
 
         self.enable_edge_guidance = enable_edge_guidance
@@ -953,7 +953,7 @@ class FDM(nn.Module):
     def forward(self, x, x_size, edge=None, sem=None):
         H , W = x_size
         
-        # 依据开关强制阻断掩码输入，实现消融
+        # Disable the selected prior inputs for the corresponding ablation.
         if not self.enable_edge_guidance: edge = None
         if not self.enable_sem_guidance: sem = None
 
@@ -962,7 +962,7 @@ class FDM(nn.Module):
         x = x + self.drop_path(self.ffn(self.norm2(x), H, W))
         return x
 
-class ResidualGroup(nn.Module):
+class EFDResidualGroup(nn.Module):
     def __init__(self, dim, reso, num_heads, semantic_ch: int = 0, split_size=[2,4], expansion_factor=4., qkv_bias=False, qk_scale=None, drop=0., attn_drop=0., drop_paths=None, act_layer=nn.GELU, norm_layer=nn.LayerNorm, depth=2, use_chk=False,
                  enable_edge_guidance=True, enable_sem_guidance=True, enable_sfa_symmetry=True, enable_cta_component=True, enable_dffn_ms_freq=True):
         super().__init__()
@@ -971,7 +971,7 @@ class ResidualGroup(nn.Module):
         self.depth = depth
 
         self.cm_blocks = nn.ModuleList([
-            FDM(
+            PFDB(
                 dim=dim,
                 expansion_factor=expansion_factor,
                 semantic_ch=semantic_ch,
@@ -992,7 +992,7 @@ class ResidualGroup(nn.Module):
         ])
 
         self.attn_blocks = nn.ModuleList([
-            FCA(
+            EFDTransformerBlock(
                 dim=dim,
                 num_heads=num_heads,
                 reso = reso,
@@ -1101,7 +1101,7 @@ class EFD(nn.Module):
         num_out_ch = in_chans
         self.img_range = img_range
         
-        # 使用 register_buffer 确保均值张量随模型移动
+        # Register the mean as a buffer so it follows the model device.
         if in_chans == 3:
             rgb_mean = (0.4488, 0.4371, 0.4040)
             self.register_buffer('mean', torch.Tensor(rgb_mean).view(1, 3, 1, 1))
@@ -1131,7 +1131,7 @@ class EFD(nn.Module):
         )
 
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]
-        self.rg = ResidualGroup(
+        self.rg = EFDResidualGroup(
             dim=embed_dim, semantic_ch=semantic_ch, num_heads=num_heads, reso=img_size,
             split_size=split_size, expansion_factor=expansion_factor, qkv_bias=qkv_bias,
             qk_scale=qk_scale, drop=drop_rate, attn_drop=attn_drop_rate,
@@ -1187,17 +1187,17 @@ class EFD(nn.Module):
         x = x / self.img_range + self.mean
         return x
 
-    # ======= 新增集成的方法 =======
+    # Integrated profiling helpers.
 
     def get_flops(self, input_size=(3, 64, 64)):
-        """ 使用 thop 计算 FLOPs """
+        """Return the partial THOP operation count and parameter estimate."""
         device = next(self.parameters()).device
         input_tensor = torch.randn(1, *input_size).to(device)
         flops, params = profile(self, inputs=(input_tensor,), verbose=False)
         return flops, params
 
     def get_inference_time(self, input_size=(3, 64, 64), warmup=10, repeats=100):
-        """ 计算推理时间（毫秒） """
+        """Measure average inference latency in milliseconds."""
         device = next(self.parameters()).device
         input_tensor = torch.randn(1, *input_size).to(device)
         self.eval()
